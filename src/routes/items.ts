@@ -16,13 +16,14 @@ const ItemBody = z.object({
   barcode: z.string().nullish(),
   reorderPoint: z.number().nullish(),
   unitCost: z.number().nullish(),
+  unitPrice: z.number().nullish(), // sell price sent to Jetbuilt on checkout
   active: z.boolean().optional(),
 });
 
 const COLUMNS = {
   sku: 'sku', name: 'name', description: 'description', manufacturer: 'manufacturer', model: 'model',
   category: 'category', unit: 'unit', tracking: 'tracking', barcode: 'barcode',
-  reorderPoint: 'reorder_point', unitCost: 'unit_cost', active: 'active',
+  reorderPoint: 'reorder_point', unitCost: 'unit_cost', unitPrice: 'unit_price', active: 'active',
 };
 
 export async function itemRoutes(app: FastifyInstance) {
@@ -59,10 +60,10 @@ export async function itemRoutes(app: FastifyInstance) {
     const b = ItemBody.parse(req.body);
     const item = await withTx(async (c) => {
       const [row] = await query(
-        `INSERT INTO items (sku, name, description, manufacturer, model, category, unit, tracking, barcode, reorder_point, unit_cost)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
+        `INSERT INTO items (sku, name, description, manufacturer, model, category, unit, tracking, barcode, reorder_point, unit_cost, unit_price)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING *`,
         [b.sku, b.name, b.description ?? null, b.manufacturer ?? null, b.model ?? null, b.category ?? null,
-          b.unit, b.tracking, b.barcode || null, b.reorderPoint ?? null, b.unitCost ?? null],
+          b.unit, b.tracking, b.barcode || null, b.reorderPoint ?? null, b.unitCost ?? null, b.unitPrice ?? null],
         c,
       );
       await audit(c, { actor: actor(req), action: 'item.create', entityType: 'item', entityId: row.id, detail: b });
