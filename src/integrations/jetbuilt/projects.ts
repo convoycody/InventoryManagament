@@ -4,20 +4,19 @@
  * Uses the shared JetbuiltHttp client (src/integrations/jetbuilt/http.ts) so the
  * rate limiter, retries and auth headers are shared with the billing code.
  *
- * GUESSES (verify against the sandbox before relying on them):
- *  - GET /projects accepts `active=true` (returns projects in an "active" stage) and
- *    `min_updated_at` (ISO timestamp). Seen in MindCloud's published "get projects"
- *    action; not confirmed against the raw Jetbuilt API.
- *  - Raw field names are snake_case (`updated_at`, `custom_id`, `client_name`).
- *    MindCloud shows camelCase, so normalization accepts both.
- *  - Stage names "contract" and "install" are the billable ones by default.
- *    Override with JETBUILT_BILLABLE_STAGES.
+ * Confirmed from Jetbuilt's public API docs (github.com/Jetbuilt/jetbuilt-api-docs):
+ *  - GET /projects?active=true returns projects in an active stage; fields are
+ *    snake_case (custom_id, stage, updated_at, active) and client is only { id }.
+ *  - Stage enum: opportunity, estimate, revisions, proposal, contract, install,
+ *    review, completed, icebox, lost, template, trash.
+ *  - GET /clients/:id returns company_name.
+ * GUESS: "contract" and "install" are the billable stages (JETBUILT_BILLABLE_STAGES).
  */
-
 import type { ProjectRecord } from '../types.js';
 
 /** Minimal view of JetbuiltHttp that this module needs. */
 export interface JetbuiltLister {
+  request?<T>(method: string, path: string, opts?: { audit?: boolean; context?: { entityType?: string; entityId?: string } }): Promise<T>;
   getAll<T>(
     path: string,
     query?: Record<string, string | number | boolean | undefined>,
@@ -124,11 +123,42 @@ export async function listActiveProjects(http: JetbuiltLister): Promise<Jetbuilt
 export async function fetchJetbuiltProjects(
   http: JetbuiltLister,
   billableStages: string[] | '*' = parseBillableStages(process.env.JETBUILT_BILLABLE_STAGES),
+  clientNames: ClientNameCache = defaultClientNames,
 ): Promise<NormalizedProject[]> {
   const byId = new Map<string, NormalizedProject>();
   for (const raw of await listActiveProjects(http)) {
     const p = normalizeProject(raw, billableStages);
-    if (!byId.has(p.externalId)) byId.set(p.externalId, p);
+    if (byId.has(p.externalId)) continue;
+    if (!p.clientName && raw.client?.id != null) p.clientName = await clientNames.get(http, String(raw.client.id));
+    byId.set(p.externalId, p);
   }
   return [...byId.values()];
 }
+
+/**
+ * The project list only carries client { id }, so names come from GET /clients/:id,
+ * cached in memory (24h) so a 5-minute sync doesn't re-fetch them every run.
+ * A failed lookup leaves the name empty rather than failing the sync.
+ */
+export class ClientNameCache {
+  private entries = new Map<string, { name: string | null; at: number }>();
+  constructor(private ttlMs = 24 * 60 * 60 * 1000, private now = () => Date.now()) {}
+
+  async get(http: JetbuiltLister, clientId: string): Promise<string | null> {
+    const hit = this.entries.get(clientId);
+    if (hit && this.now() - hit.at < this.ttlMs) return hit.name;
+    if (!http.request) return null;
+    try {
+      const c = await http.request<{ company_name?: string | null; primary_contact_first_name?: string | null; primary_contact_last_name?: string | null }>(
+        'GET', `/clients/${encodeURIComponent(clientId)}`, { context: { entityType: 'jetbuilt_client', entityId: clientId } },
+      );
+      const person = [str(c?.primary_contact_first_name), str(c?.primary_contact_last_name)].filter(Boolean).join(' ');
+      const name = str(c?.company_name) ?? (person || null);
+      this.entries.set(clientId, { name, at: this.now() });
+      return name;
+    } catch {
+      return hit?.name ?? null;
+    }
+  }
+}
+const defaultClientNames = new ClientNameCache();

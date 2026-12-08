@@ -101,3 +101,23 @@ test('a second concurrent sync is skipped', async () => {
     holder.release();
   }
 });
+
+test('client names are looked up once and cached', async () => {
+  const { ClientNameCache } = await import('../src/integrations/jetbuilt/projects.js');
+  const calls: string[] = [];
+  const http: JetbuiltLister = {
+    async *getAll<T>() {
+      yield* [{ id: 1, name: 'A', client: { id: 9 } }, { id: 2, name: 'B', client: { id: 9 } }, { id: 3, name: 'C', client: { id: 5 } }] as T[];
+    },
+    async request<T>(_m: string, path: string) {
+      calls.push(path);
+      if (path.endsWith('/5')) throw new Error('404');
+      return { company_name: "Smith's AV World" } as T;
+    },
+  };
+  const cache = new ClientNameCache();
+  const out = await fetchJetbuiltProjects(http, '*', cache);
+  assert.deepEqual(out.map((p) => p.clientName), ["Smith's AV World", "Smith's AV World", null]);
+  await fetchJetbuiltProjects(http, '*', cache);
+  assert.deepEqual(calls, ['/clients/9', '/clients/5', '/clients/5']);
+});
