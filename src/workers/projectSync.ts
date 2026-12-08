@@ -1,10 +1,30 @@
 // Pulls projects from each configured source into external_projects.
 import { audit } from '../audit.js';
-import { query, withTx } from '../db/pool.js';
+import { pool, query, withTx } from '../db/pool.js';
 import { projectSources } from '../integrations/index.js';
 import type { ProjectSource } from '../integrations/types.js';
 
+// Per-source advisory lock keys, so the loop, POST /api/projects/sync and a second
+// app instance never sync the same source at once.
+const LOCK_KEYS: Record<string, number> = { jetbuilt: 74_201_001, rentalworks: 74_201_002 };
+
 export async function syncSource(source: ProjectSource, actor = 'system:project-sync') {
+  const lockKey = LOCK_KEYS[source.system] ?? 74_201_000;
+  const lockClient = await pool.connect();
+  try {
+    const [{ ok }] = (await lockClient.query<{ ok: boolean }>('SELECT pg_try_advisory_lock($1) AS ok', [lockKey])).rows;
+    if (!ok) return { source: source.system, status: 'skipped', error: 'sync already running' };
+    try {
+      return await syncSourceLocked(source, actor);
+    } finally {
+      await lockClient.query('SELECT pg_advisory_unlock($1)', [lockKey]).catch(() => {});
+    }
+  } finally {
+    lockClient.release();
+  }
+}
+
+async function syncSourceLocked(source: ProjectSource, actor: string) {
   const [run] = await query<{ id: number }>(
     `INSERT INTO sync_runs (source, kind) VALUES ($1, 'projects') RETURNING id`,
     [source.system],
@@ -27,8 +47,10 @@ export async function syncSource(source: ProjectSource, actor = 'system:project-
         );
       }
       // Projects that dropped out of the source's active list stop being offered,
-      // but are kept so past movements still point at them.
-      await c.query(
+      // but are kept so past movements still point at them. An empty pull is far
+      // more likely an API/permission problem than every project closing at once,
+      // so it never empties the picker.
+      if (seen.length > 0) await c.query(
         `UPDATE external_projects SET is_billable = false
           WHERE source = $1 AND is_billable AND NOT (external_id = ANY($2::text[]))`,
         [source.system, seen],
