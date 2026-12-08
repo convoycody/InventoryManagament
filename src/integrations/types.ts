@@ -30,7 +30,7 @@ export interface PostingJob {
   posting: { id: string; movement_id: string; project_id: string; attempts: number; batch_id: string | null; mode: string | null };
   movement: { id: string; kind: string; batch_id: string | null; item_id: string; serial_id: string | null; quantity: number; note: string | null; performed_by: string; created_at: string };
   project: { id: string; external_id: string; number: string | null; name: string };
-  item: { id: string; sku: string; name: string; manufacturer: string | null; model: string | null; unit_cost: number | null; unit_price?: number | null };
+  item: { id: string; sku: string; name: string; tracking: 'bulk' | 'serialized'; manufacturer: string | null; model: string | null; unit_cost: number | null; unit_price?: number | null };
   serial: { id: string; serial_number: string } | null;
 }
 

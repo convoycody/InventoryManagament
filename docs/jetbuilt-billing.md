@@ -22,22 +22,34 @@ Each item needs `manufacturer` and `model` (Jetbuilt requires both to create a p
 item). Set `unitPrice` on the item (column `unit_price`) to bill at a price; without it
 Jetbuilt bills the line at 0.
 
+## Which Jetbuilt line a checkout changes
+
+Confirmed with Cody (2026-12-08):
+
+- **Serialized gear** (amps, speakers, rigging bars, mics) fulfils the quote. We find the
+  designed line with the same manufacturer + model and mark it as pulled: serial numbers
+  and a pulled count go in its `metadata.inventory`. Its quantity and price don't change.
+  If every matching designed line is already fully pulled, or the model isn't on the
+  quote, the unit goes on a stock-pull line (below) and is billed.
+- **Misc / bulk items** go on a separate **stock-pull line**, one per item per project.
+  Each checkout raises its quantity, so they're billed on the BOM.
+  GUESS: bulk items always use a stock-pull line, even when the quote has the same model.
+- Returns (`checkin` postings) reverse this: a returned serial is un-marked on the designed
+  line, or subtracted from the stock-pull line (never below 0). The scaffold doesn't queue
+  postings for check-ins yet.
+
 ## What happens per posting
 
-1. The outbox claims the posting (`SKIP LOCKED`); the handler takes an advisory lock on
-   (project, item) so two postings can't race on one line.
-2. Read the project's lines (`GET /projects/:id/items`, all pages).
-3. Find *our* line for this item: the `external_ref` of the last sent posting for this item
-   and project, else a line whose `metadata.inventory.item_id` matches. Lines the designer
-   added are never changed.
-4. No line yet: `POST /projects/:id/items` with manufacturer, model, quantity, price, a
-   "Pulled from stock" note and `metadata.inventory` (item id, SKU, movement ids, serials).
-   Line exists: `PATCH /projects/:id/items/:lineId` with the new `quantity_per_room`.
-   Returns (`checkin` postings) subtract, never below 0. The scaffold doesn't queue
-   postings for check-ins yet.
-5. The posting is marked `sent` with `external_ref` = the Jetbuilt line id.
+1. The outbox claims the posting (`SKIP LOCKED`); the handler takes an advisory lock on the
+   project so two postings can't race on one line.
+2. Read the project's lines (`GET /projects/:id/items`, all pages) and plan the change
+   (`src/billing/jetbuiltLine.ts`).
+3. Designed line: `PATCH /projects/:id/items/:lineId` with metadata only.
+   Stock-pull line: `POST /projects/:id/items` (manufacturer, model, quantity, price,
+   "Pulled from stock" note) or `PATCH` its `quantity_per_room`.
+4. The posting is marked `sent` with `external_ref` = the Jetbuilt line id.
 
-If the movement id is already in the line's metadata, nothing is sent (safe retries).
+If the movement id is already in any line's metadata, nothing is sent (safe retries).
 
 ## Failures
 
@@ -59,7 +71,7 @@ If the movement id is already in the line's metadata, nothing is sent (safe retr
 
 ## Assumptions to confirm
 
-- One Jetbuilt line per item per project, separate from the designed proposal lines.
+- Designed lines are matched on manufacturer + model (case-insensitive), physical items only.
 - The line's room must have quantity 1 (otherwise per-room quantities multiply); a line in
   a multi-quantity room fails for review.
 - Jetbuilt Stock (`/stock/items`) is not decremented yet.

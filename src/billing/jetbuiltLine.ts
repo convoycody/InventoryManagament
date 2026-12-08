@@ -1,11 +1,20 @@
 /**
- * Pure decision logic: given a checkout (or return) and the matching Jetbuilt line,
- * decide what to send. No I/O here so it is easy to test.
+ * Pure decision logic: given a checkout (or return) and the project's Jetbuilt lines,
+ * decide which line to change and how. No I/O here so it is easy to test.
  *
- * Billing model (GUESS, to confirm with the team): every internal item billed to a
- * Jetbuilt project gets ONE line in that project, tagged in `metadata.inventory`.
- * Checkouts add to that line's quantity; returns subtract (never below 0).
- * Lines the designer put on the proposal are left alone.
+ * Rule (confirmed with Cody 2026-12-08):
+ *  - Serialized gear (amps, speakers, rigging bars, mics) fulfils the DESIGNED line:
+ *    we find the quoted line with the same manufacturer + model and mark it as pulled
+ *    (serials, pulled quantity) without changing its quantity or price.
+ *  - Misc / bulk items pulled outside the quote are ADDED to the BOM as a separate
+ *    "stock pull" line per item, whose quantity rises with each checkout (this bills them).
+ *  - Serialized gear beyond the designed quantity, or with no matching designed line,
+ *    also goes on a stock-pull line.
+ *  GUESS: bulk items always go on a stock-pull line, even if the quote has the same model.
+ *
+ * All our state lives in the line's `metadata.inventory`:
+ *   designed line:   { role: 'designed', pulled_quantity, serials, movement_ids, item_ids }
+ *   stock-pull line: { role: 'stock_pull', item_id, sku, serials, movement_ids }
  */
 import type {
   CreateProjectItemInput, JetbuiltProjectItem, UpdateProjectItemInput,
@@ -28,6 +37,7 @@ export interface BillableItem {
   id: string;
   sku: string;
   name: string;
+  tracking: 'bulk' | 'serialized';
   manufacturer: string | null;
   model: string | null;
   unitPrice: number | null;
@@ -38,19 +48,21 @@ export interface LinePlacement {
   systemName?: string;
 }
 
-export interface InventoryMetadata {
-  item_id: string;
-  sku: string;
+interface BaseMeta {
   pulled_from_stock: true;
   movement_ids: string[];
   serials?: string[];
   last_movement_at?: string;
 }
+export interface StockPullMeta extends BaseMeta { role?: 'stock_pull'; item_id: string; sku: string }
+export interface DesignedMeta extends BaseMeta { role: 'designed'; pulled_quantity: number; item_ids: string[] }
+export type InventoryMetadata = StockPullMeta | DesignedMeta;
 
+export type LineTarget = 'designed' | 'stock_pull';
 export type LinePlan =
   | { action: 'noop'; reason: string; lineId: number }
-  | { action: 'create'; body: CreateProjectItemInput }
-  | { action: 'update'; lineId: number; body: UpdateProjectItemInput };
+  | { action: 'create'; target: 'stock_pull'; body: CreateProjectItemInput }
+  | { action: 'update'; target: LineTarget; lineId: number; body: UpdateProjectItemInput };
 
 export class BillingConfigError extends Error {
   readonly retryable = false;
@@ -65,29 +77,86 @@ export function signedQty(m: BillableMovement): number {
 
 export function readInventoryMeta(line: JetbuiltProjectItem): InventoryMetadata | null {
   const meta = line.metadata?.[METADATA_KEY] as InventoryMetadata | undefined;
-  return meta && typeof meta === 'object' && typeof meta.item_id === 'string' ? meta : null;
+  return meta && typeof meta === 'object' && Array.isArray(meta.movement_ids) ? meta : null;
 }
 
-/** Find our line for this item among a project's lines (by the metadata tag we write). */
-export function findOurLine(lines: JetbuiltProjectItem[], itemId: string, preferredId?: number | null) {
+function stockPullMeta(line: JetbuiltProjectItem): StockPullMeta | null {
+  const m = readInventoryMeta(line);
+  return m && m.role !== 'designed' && typeof (m as StockPullMeta).item_id === 'string' ? (m as StockPullMeta) : null;
+}
+
+function designedMeta(line: JetbuiltProjectItem): DesignedMeta | null {
+  const m = readInventoryMeta(line);
+  return m?.role === 'designed' ? m : null;
+}
+
+/** Our stock-pull line for this item: the mapped id if it's still a stock-pull line, else by tag. */
+export function findStockPullLine(lines: JetbuiltProjectItem[], itemId: string, preferredId?: number | null) {
   if (preferredId != null) {
     const byId = lines.find((l) => l.id === preferredId);
-    if (byId) return byId;
+    if (byId && stockPullMeta(byId)?.item_id === itemId) return byId;
   }
-  return lines.find((l) => readInventoryMeta(l)?.item_id === itemId) ?? null;
+  return lines.find((l) => stockPullMeta(l)?.item_id === itemId) ?? null;
+}
+
+const norm = (s: string | null | undefined) => (s ?? '').trim().toLowerCase();
+
+/** Quoted lines for the same manufacturer + model (never our own stock-pull lines). */
+export function findDesignedLines(lines: JetbuiltProjectItem[], item: BillableItem) {
+  if (!item.manufacturer || !item.model) return [];
+  return lines.filter((l) =>
+    !stockPullMeta(l) &&
+    (l.kind === undefined || l.kind === 'physical') &&
+    norm(l.manufacturer_name) === norm(item.manufacturer) &&
+    norm(l.model) === norm(item.model));
 }
 
 export function planLine(
-  item: BillableItem, movement: BillableMovement, existing: JetbuiltProjectItem | null,
-  placement: LinePlacement = {},
+  item: BillableItem, movement: BillableMovement, lines: JetbuiltProjectItem[],
+  opts: { placement?: LinePlacement; preferredStockLineId?: number | null } = {},
 ): LinePlan {
   const delta = signedQty(movement);
 
-  if (existing) {
-    const meta = readInventoryMeta(existing);
-    if (meta?.movement_ids?.includes(movement.id)) {
-      return { action: 'noop', reason: 'movement already applied to this line', lineId: existing.id };
+  const applied = lines.find((l) => readInventoryMeta(l)?.movement_ids.includes(movement.id));
+  if (applied) return { action: 'noop', reason: 'movement already applied to this line', lineId: applied.id };
+
+  if (item.tracking === 'serialized') {
+    const designed = findDesignedLines(lines, item);
+    if (delta > 0) {
+      const target = designed.find((l) => (designedMeta(l)?.pulled_quantity ?? 0) + delta <= Number(l.quantity ?? 0));
+      if (target) return markDesigned(target, item, movement, delta);
+    } else {
+      const target =
+        (movement.serial && designed.find((l) => designedMeta(l)?.serials?.includes(movement.serial!))) ||
+        (!findStockPullLine(lines, item.id, opts.preferredStockLineId) &&
+          designed.find((l) => (designedMeta(l)?.pulled_quantity ?? 0) > 0 && designedMeta(l)?.item_ids.includes(item.id)));
+      if (target) return markDesigned(target, item, movement, delta);
     }
+  }
+
+  return planStockPull(item, movement, delta, findStockPullLine(lines, item.id, opts.preferredStockLineId), opts.placement);
+}
+
+function markDesigned(line: JetbuiltProjectItem, item: BillableItem, m: BillableMovement, delta: number): LinePlan {
+  const prev = designedMeta(line);
+  const meta: DesignedMeta = {
+    role: 'designed',
+    pulled_from_stock: true,
+    pulled_quantity: Math.max(0, round4((prev?.pulled_quantity ?? 0) + delta)),
+    item_ids: [...new Set([...(prev?.item_ids ?? []), item.id])],
+    ...trackMovement(prev, m),
+  };
+  return {
+    action: 'update', target: 'designed', lineId: line.id,
+    body: { metadata: { ...(line.metadata ?? {}), [METADATA_KEY]: meta } },
+  };
+}
+
+function planStockPull(
+  item: BillableItem, m: BillableMovement, delta: number, existing: JetbuiltProjectItem | null,
+  placement: LinePlacement = {},
+): LinePlan {
+  if (existing) {
     const roomQty = existing.room?.quantity != null ? Number(existing.room.quantity) : 1;
     if (roomQty !== 1) {
       throw new BillingConfigError(
@@ -96,21 +165,16 @@ export function planLine(
       );
     }
     const current = Number(existing.quantity_per_room ?? existing.quantity ?? 0);
-    const next = Math.max(0, round4(current + delta));
     return {
-      action: 'update',
-      lineId: existing.id,
+      action: 'update', target: 'stock_pull', lineId: existing.id,
       body: {
-        quantity_per_room: next,
-        metadata: { ...(existing.metadata ?? {}), [METADATA_KEY]: nextMeta(item, movement, meta) },
+        quantity_per_room: Math.max(0, round4(current + delta)),
+        metadata: { ...(existing.metadata ?? {}), [METADATA_KEY]: stockMeta(item, m, stockPullMeta(existing)) },
       },
     };
   }
-
   if (delta <= 0) {
-    throw new BillingConfigError(
-      `Return of ${item.sku} has no Jetbuilt line to subtract from in this project`,
-    );
+    throw new BillingConfigError(`Return of ${item.sku} has no Jetbuilt line to subtract from in this project`);
   }
   if (!item.manufacturer || !item.model) {
     throw new BillingConfigError(
@@ -123,25 +187,25 @@ export function planLine(
     quantity_per_room: round4(delta),
     short_description: item.name,
     notes: `Pulled from stock (SKU ${item.sku}) by inventory system`,
-    metadata: { [METADATA_KEY]: nextMeta(item, movement, null) },
+    metadata: { [METADATA_KEY]: stockMeta(item, m, null) },
   };
   if (item.unitPrice != null) body.price = item.unitPrice;
   if (placement.roomName) body.room_name = placement.roomName;
   if (placement.systemName) body.system_name = placement.systemName;
-  return { action: 'create', body };
+  return { action: 'create', target: 'stock_pull', body };
 }
 
-function nextMeta(item: BillableItem, m: BillableMovement, prev: InventoryMetadata | null): InventoryMetadata {
-  const ids = [...(prev?.movement_ids ?? []), m.id].slice(-MAX_TRACKED_MOVEMENTS);
+function stockMeta(item: BillableItem, m: BillableMovement, prev: StockPullMeta | null): StockPullMeta {
+  return { role: 'stock_pull', item_id: item.id, sku: item.sku, pulled_from_stock: true, ...trackMovement(prev, m) };
+}
+
+function trackMovement(prev: BaseMeta | null, m: BillableMovement) {
+  const movement_ids = [...(prev?.movement_ids ?? []), m.id].slice(-MAX_TRACKED_MOVEMENTS);
   let serials = prev?.serials ?? [];
   if (m.serial) {
     serials = m.kind === 'checkin' ? serials.filter((s) => s !== m.serial) : [...new Set([...serials, m.serial])];
   }
-  const meta: InventoryMetadata = {
-    item_id: item.id, sku: item.sku, pulled_from_stock: true, movement_ids: ids, last_movement_at: m.createdAt,
-  };
-  if (serials.length) meta.serials = serials;
-  return meta;
+  return { movement_ids, last_movement_at: m.createdAt, ...(serials.length ? { serials } : {}) };
 }
 
 function round4(n: number) { return Math.round(n * 10_000) / 10_000; }

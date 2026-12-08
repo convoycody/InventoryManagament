@@ -182,3 +182,31 @@ test('review queue lists stuck postings and retry puts them back', async () => {
     await app.close();
   }
 });
+
+test('serialized gear marks the quoted line; extras beyond the quote get their own billed line', async () => {
+  const [amp] = await query(
+    `INSERT INTO items (sku, name, manufacturer, model, tracking, unit_price) VALUES ($1,'Amp','Crown','DCi 4|600','serialized',1999) RETURNING id`,
+    [`JB-AMP-${run}-${n}`]);
+  const quoted = fake.addLine(ids.projectExt, { manufacturer_name: 'Crown', model: 'DCi 4|600', quantity: '2.0', quantity_per_room: '2.0', kind: 'physical' });
+  const out: string[] = [];
+  for (const sn of ['S1', 'S2', 'S3']) {
+    const [s] = await query(`INSERT INTO serials (item_id, serial_number) VALUES ($1,$2) RETURNING id`, [amp.id, sn]);
+    const [m] = await query(
+      `INSERT INTO movements (kind, item_id, serial_id, quantity, from_location_id, project_id, performed_by)
+       VALUES ('checkout',$1,$2,1,$3,$4,'cody') RETURNING id`, [amp.id, s.id, ids.loc, ids.project]);
+    const [p] = await query(`INSERT INTO bill_postings (movement_id, project_id, system) VALUES ($1,$2,'jetbuilt') RETURNING id`, [m.id, ids.project]);
+    await send(p.id);
+    out.push((await posting(p.id)).external_ref);
+  }
+  const all = lines();
+  assert.equal(all.length, 2);
+  const q = all.find((l) => l.id === quoted.id)!;
+  assert.equal(q.quantity_per_room, '2.0'); // quote unchanged
+  assert.equal((q.metadata as any).inventory.pulled_quantity, 2);
+  assert.deepEqual((q.metadata as any).inventory.serials, ['S1', 'S2']);
+  const extra = all.find((l) => l.id !== quoted.id)!;
+  assert.equal(extra.quantity_per_room, '1.0');
+  assert.equal(extra.price, '1999');
+  assert.deepEqual((extra.metadata as any).inventory.serials, ['S3']);
+  assert.deepEqual(out, [String(quoted.id), String(quoted.id), String(extra.id)]);
+});

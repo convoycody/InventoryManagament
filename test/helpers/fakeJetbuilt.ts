@@ -61,7 +61,7 @@ export class FakeJetbuilt {
       const q = String(Number(body.quantity_per_room ?? 1).toFixed(1));
       const line = this.addLine(projectId, {
         manufacturer_name: body.manufacturer_name, model: body.model, quantity: q, quantity_per_room: q,
-        short_description: body.short_description, notes: body.notes, price: String(body.price ?? '0.0'),
+        short_description: body.short_description, notes: body.notes, price: String(body.price ?? '0.0'), kind: 'physical',
         metadata: body.metadata ?? null,
       });
       return json(structuredClone(line), 201);

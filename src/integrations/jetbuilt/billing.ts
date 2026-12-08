@@ -4,10 +4,12 @@
  * The generic outbox loop (src/workers/billingOutbox.ts) claims postings with SKIP LOCKED,
  * marks them sent/failed, backs off and writes 'jetbuilt.bill.sent' / 'jetbuilt.bill.failed'.
  * This handler:
- *  1. locks (project, item) with an advisory lock so two postings can't race on one line,
- *  2. reads the project's lines and finds ours (last posting's external_ref, else the
- *     metadata.inventory.item_id tag), never touching lines the designer added,
- *  3. creates the line or PATCHes its quantity_per_room,
+ *  1. locks the project with an advisory lock so two postings can't race on one line,
+ *  2. reads the project's lines and plans the change (src/billing/jetbuiltLine.ts):
+ *     serialized gear marks the matching designed (quoted) line as pulled without changing
+ *     its quantity; misc items, and gear beyond the quote, go on a separate stock-pull line
+ *     whose quantity is billed,
+ *  3. PATCHes the designed line's metadata, or creates / PATCHes the stock-pull line,
  *  4. writes 'jetbuilt.project_item.created|updated|already_applied' to audit_log.
  * Every HTTP call is also audited by the client ('jetbuilt.api_call').
  *
@@ -21,7 +23,7 @@ import type pg from 'pg';
 import { audit } from '../../audit.js';
 import { config } from '../../config.js';
 import {
-  BillingConfigError, findOurLine, planLine, type BillableItem, type BillableMovement, type LinePlacement,
+  BillingConfigError, planLine, type BillableItem, type BillableMovement, type LinePlacement,
 } from '../../billing/jetbuiltLine.js';
 import { MAX_POSTING_ATTEMPTS, type BillingHandler, type PostingJob, type PostingResult } from '../types.js';
 import { JetbuiltApiError, type JetbuiltHttp } from './http.js';
@@ -41,7 +43,7 @@ export function createJetbuiltBillingHandler(opts: JetbuiltBillingOptions): Bill
     system: 'jetbuilt',
     enabled: opts.enabled,
     async send(job, client) {
-      const lockKey = `jetbuilt:${job.project.id}:${job.item.id}`;
+      const lockKey = `jetbuilt:${job.project.id}`;
       await client.query('SELECT pg_advisory_lock(hashtext($1))', [lockKey]);
       try {
         return await sendLocked(job, client, opts.http(), opts.placement?.() ?? {});
@@ -82,10 +84,9 @@ async function sendLocked(
   const preferredId = prev.rows[0] ? Number(prev.rows[0].external_ref) : null;
 
   const lines = await listProjectItems(http, projectExt, ctx);
-  const existing = findOurLine(lines, job.item.id, preferredId);
 
   const item: BillableItem = {
-    id: job.item.id, sku: job.item.sku, name: job.item.name,
+    id: job.item.id, sku: job.item.sku, name: job.item.name, tracking: job.item.tracking,
     manufacturer: job.item.manufacturer, model: job.item.model,
     unitPrice: job.item.unit_price ?? null,
   };
@@ -94,7 +95,7 @@ async function sendLocked(
     createdAt: job.movement.created_at, actor: job.movement.performed_by,
     fromLocationName: null, serial: job.serial?.serial_number ?? null,
   };
-  const plan = planLine(item, movement, existing, placement);
+  const plan = planLine(item, movement, lines, { placement, preferredStockLineId: preferredId });
 
   let line: JetbuiltProjectItem;
   let request: unknown = null;
@@ -105,7 +106,7 @@ async function sendLocked(
     request = { method: 'PATCH', path: `/projects/${projectExt}/items/${plan.lineId}`, body: plan.body };
     line = await updateProjectItem(http, projectExt, plan.lineId, plan.body, ctx);
   } else {
-    line = existing!;
+    line = lines.find((l) => l.id === plan.lineId)!;
   }
 
   await audit(client, {
@@ -114,7 +115,8 @@ async function sendLocked(
     entityType: 'movement',
     entityId: job.movement.id,
     detail: {
-      posting_id: job.posting.id, project_external_id: projectExt, project_item_id: line.id,
+      posting_id: job.posting.id, line_role: plan.action === 'noop' ? undefined : plan.target,
+      project_external_id: projectExt, project_item_id: line.id,
       quantity_per_room: line.quantity_per_room, sku: job.item.sku, movement_kind: job.movement.kind,
       quantity: Number(job.movement.quantity), requested_by: job.movement.performed_by,
     },
