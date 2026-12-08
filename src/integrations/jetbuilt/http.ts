@@ -178,6 +178,10 @@ export class JetbuiltHttp {
     if (!url.startsWith(this.baseUrl + '/') && url !== this.baseUrl) {
       throw new JetbuiltApiError(`Refusing to call non-Jetbuilt URL ${url}`, null, null, false);
     }
+    // A POST whose outcome is unknown (network error, 5xx) must not be resent blindly: it
+    // could create a second line. Only 429 (rejected before processing) is safe to resend;
+    // the caller reconciles anything else on its next attempt.
+    const idempotent = method !== 'POST';
     let attempt = 0;
     for (;;) {
       attempt++;
@@ -195,14 +199,14 @@ export class JetbuiltHttp {
           body: body !== undefined ? JSON.stringify(body) : undefined,
         });
       } catch (err) {
-        if (attempt <= this.maxRetries) { await this.sleep(backoff(attempt)); continue; }
+        if (idempotent && attempt <= this.maxRetries) { await this.sleep(backoff(attempt)); continue; }
         throw new JetbuiltApiError(`Network error calling Jetbuilt: ${(err as Error).message}`, null, null, true);
       }
       const parsed = await parseBody(res);
       if (res.ok) return { status: res.status, body: parsed, headers: res.headers };
 
       const retryable = res.status === 429 || res.status >= 500;
-      if (retryable && attempt <= this.maxRetries) {
+      if (retryable && (idempotent || res.status === 429) && attempt <= this.maxRetries) {
         const ra = Number(res.headers.get('retry-after'));
         await this.sleep(Number.isFinite(ra) && ra > 0 ? ra * 1000 : backoff(attempt));
         continue;

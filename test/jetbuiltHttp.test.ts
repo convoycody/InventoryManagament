@@ -91,3 +91,23 @@ test('nextLink parses RFC 5988 headers', () => {
   assert.equal(nextLink('<https://a/api/x?page=1>; rel="prev", <https://a/api/x?page=3>; rel="next"'), 'https://a/api/x?page=3');
   assert.equal(nextLink('<https://a/api/x?page=1>; rel="first"'), null);
 });
+
+test('a POST is not resent after a 503 or network error (outcome unknown)', async () => {
+  const { fake, http } = setup();
+  fake.failNext = [503];
+  await assert.rejects(http.request('POST', '/projects/1/items', { body: { manufacturer_name: 'A', model: 'B' } }),
+    (e: JetbuiltApiError) => e.status === 503 && e.retryable);
+  assert.equal(fake.calls.length, 1);
+
+  const flaky = setup({ fetch: async () => { throw new Error('socket hang up'); } });
+  await assert.rejects(flaky.http.request('POST', '/projects/1/items', { body: {} }), /Network error/);
+  assert.equal(flaky.sleeps.length, 0);
+});
+
+test('a POST is resent after 429 (rejected before processing)', async () => {
+  const { fake, http } = setup();
+  fake.failNext = [429];
+  await http.request('POST', '/projects/1/items', { body: { manufacturer_name: 'A', model: 'B' } });
+  assert.equal(fake.calls.length, 2);
+  assert.equal(fake.lines('1').length, 1);
+});

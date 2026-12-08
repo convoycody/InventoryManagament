@@ -210,3 +210,24 @@ test('serialized gear marks the quoted line; extras beyond the quote get their o
   assert.deepEqual((extra.metadata as any).inventory.serials, ['S3']);
   assert.deepEqual(out, [String(quoted.id), String(quoted.id), String(extra.id)]);
 });
+
+test('a new line that lands in a multi-quantity room is zeroed and held for review', async () => {
+  fake.defaultRoom = { id: 7, name: 'Classroom', quantity: '4.0' };
+  const a = await queue(3);
+  await send(a.postingId);
+  const p = await posting(a.postingId);
+  assert.equal(p.status, 'failed');
+  assert.match(p.last_error, /quantity 4/);
+  assert.equal(p.attempts, MAX_POSTING_ATTEMPTS);
+  const [line] = lines();
+  assert.equal(line.quantity_per_room, '0.0');
+  assert.deepEqual((line.metadata as any).inventory.movement_ids, []);
+
+  // Someone moves the line to a quantity-1 room, then retries: billed once.
+  line.room = { id: 1, name: 'Room 1', quantity: '1.0' };
+  await query(`UPDATE bill_postings SET status = 'pending', attempts = 0, next_attempt_at = now() WHERE id = $1`, [a.postingId]);
+  await send(a.postingId);
+  assert.equal((await posting(a.postingId)).status, 'sent');
+  assert.equal(lines().length, 1);
+  assert.equal(lines()[0].quantity_per_room, '3.0');
+});

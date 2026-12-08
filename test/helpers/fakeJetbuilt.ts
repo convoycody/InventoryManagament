@@ -12,6 +12,8 @@ export class FakeJetbuilt {
   /** Queue of forced responses for the next calls (status codes). */
   failNext: number[] = [];
   pageSize = 25;
+  /** Room new lines land in (Jetbuilt's default is the project's first room). */
+  defaultRoom = { id: 1, name: 'Room 1', quantity: '1.0' };
   private nextId = 5000;
 
   addLine(projectId: string, line: Partial<JetbuiltProjectItem>): JetbuiltProjectItem {
@@ -61,7 +63,7 @@ export class FakeJetbuilt {
       const q = String(Number(body.quantity_per_room ?? 1).toFixed(1));
       const line = this.addLine(projectId, {
         manufacturer_name: body.manufacturer_name, model: body.model, quantity: q, quantity_per_room: q,
-        short_description: body.short_description, notes: body.notes, price: String(body.price ?? '0.0'), kind: 'physical',
+        short_description: body.short_description, notes: body.notes, price: String(body.price ?? '0.0'), kind: 'physical', room: { ...this.defaultRoom },
         metadata: body.metadata ?? null,
       });
       return json(structuredClone(line), 201);

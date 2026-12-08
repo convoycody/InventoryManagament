@@ -130,3 +130,15 @@ test('findStockPullLine ignores designed lines even when they are the mapped id'
   assert.equal(findStockPullLine([designed, ours], 'item-1', 1)?.id, 2);
   assert.equal(findStockPullLine([designed], 'item-1'), null);
 });
+
+test('configured checkout room with quantity > 1 is refused before creating', () => {
+  const inBigRoom = designedAmp({ room: { id: 9, name: 'Classroom', quantity: '4.0' } });
+  assert.throws(() => planLine(cable, mv(), [inBigRoom], { placement: { roomName: 'classroom' } }), /quantity 4/);
+});
+
+test('movement ids are never pruned', () => {
+  const ids = Array.from({ length: 500 }, (_, i) => `m${i}`);
+  const big = pullLine({ metadata: { inventory: { role: 'stock_pull', item_id: 'item-1', sku: 'CBL-100', pulled_from_stock: true, movement_ids: ids } } });
+  assert.equal(meta(planLine(cable, mv({ id: 'new' }), [big])).movement_ids.length, 501);
+  assert.equal(planLine(cable, mv({ id: 'm0' }), [big]).action, 'noop');
+});

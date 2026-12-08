@@ -23,7 +23,7 @@ import type pg from 'pg';
 import { audit } from '../../audit.js';
 import { config } from '../../config.js';
 import {
-  BillingConfigError, planLine, type BillableItem, type BillableMovement, type LinePlacement,
+  BillingConfigError, multiRoomError, neutralisedCreate, planLine, roomQuantity, type BillableItem, type BillableMovement, type LinePlacement,
 } from '../../billing/jetbuiltLine.js';
 import { MAX_POSTING_ATTEMPTS, type BillingHandler, type PostingJob, type PostingResult } from '../types.js';
 import { JetbuiltApiError, type JetbuiltHttp } from './http.js';
@@ -102,6 +102,13 @@ async function sendLocked(
   if (plan.action === 'create') {
     request = { method: 'POST', path: `/projects/${projectExt}/items`, body: plan.body };
     line = await createProjectItem(http, projectExt, plan.body, ctx);
+    if (roomQuantity(line) !== 1) {
+      // Jetbuilt put it in a room with quantity > 1, which multiplies what we bill.
+      // Zero it and un-apply the movement, then fail for review; after the line is moved
+      // to a quantity-1 room, a retry finds it by its tag and adds the quantity.
+      await updateProjectItem(http, projectExt, line.id, neutralisedCreate(line, job.movement.id), ctx);
+      throw multiRoomError(`line ${line.id} in room "${line.room?.name}"`, roomQuantity(line));
+    }
   } else if (plan.action === 'update') {
     request = { method: 'PATCH', path: `/projects/${projectExt}/items/${plan.lineId}`, body: plan.body };
     line = await updateProjectItem(http, projectExt, plan.lineId, plan.body, ctx);

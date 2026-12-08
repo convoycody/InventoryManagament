@@ -21,7 +21,6 @@ import type {
 } from '../integrations/jetbuilt/projectItems.js';
 
 export const METADATA_KEY = 'inventory';
-const MAX_TRACKED_MOVEMENTS = 200;
 
 export interface BillableMovement {
   id: string;
@@ -134,7 +133,7 @@ export function planLine(
     }
   }
 
-  return planStockPull(item, movement, delta, findStockPullLine(lines, item.id, opts.preferredStockLineId), opts.placement);
+  return planStockPull(item, movement, delta, findStockPullLine(lines, item.id, opts.preferredStockLineId), lines, opts.placement);
 }
 
 function markDesigned(line: JetbuiltProjectItem, item: BillableItem, m: BillableMovement, delta: number): LinePlan {
@@ -154,16 +153,11 @@ function markDesigned(line: JetbuiltProjectItem, item: BillableItem, m: Billable
 
 function planStockPull(
   item: BillableItem, m: BillableMovement, delta: number, existing: JetbuiltProjectItem | null,
-  placement: LinePlacement = {},
+  lines: JetbuiltProjectItem[], placement: LinePlacement = {},
 ): LinePlan {
   if (existing) {
-    const roomQty = existing.room?.quantity != null ? Number(existing.room.quantity) : 1;
-    if (roomQty !== 1) {
-      throw new BillingConfigError(
-        `Jetbuilt line ${existing.id} is in room "${existing.room?.name}" with quantity ${roomQty}; ` +
-        'per-room quantities would be multiplied. Move the line to a room with quantity 1.',
-      );
-    }
+    const roomQty = roomQuantity(existing);
+    if (roomQty !== 1) throw multiRoomError(`line ${existing.id} in room "${existing.room?.name}"`, roomQty);
     const current = Number(existing.quantity_per_room ?? existing.quantity ?? 0);
     return {
       action: 'update', target: 'stock_pull', lineId: existing.id,
@@ -172,6 +166,10 @@ function planStockPull(
         metadata: { ...(existing.metadata ?? {}), [METADATA_KEY]: stockMeta(item, m, stockPullMeta(existing)) },
       },
     };
+  }
+  if (placement.roomName) {
+    const r = lines.find((l) => norm(l.room?.name) === norm(placement.roomName))?.room;
+    if (r && Number(r.quantity) !== 1) throw multiRoomError(`room "${r.name}"`, Number(r.quantity));
   }
   if (delta <= 0) {
     throw new BillingConfigError(`Return of ${item.sku} has no Jetbuilt line to subtract from in this project`);
@@ -200,12 +198,37 @@ function stockMeta(item: BillableItem, m: BillableMovement, prev: StockPullMeta 
 }
 
 function trackMovement(prev: BaseMeta | null, m: BillableMovement) {
-  const movement_ids = [...(prev?.movement_ids ?? []), m.id].slice(-MAX_TRACKED_MOVEMENTS);
+  // Never pruned: a failed posting can be re-queued at any time, and this list is what
+  // stops it being applied twice. ~40 bytes per checkout.
+  const movement_ids = [...(prev?.movement_ids ?? []), m.id];
   let serials = prev?.serials ?? [];
   if (m.serial) {
     serials = m.kind === 'checkin' ? serials.filter((s) => s !== m.serial) : [...new Set([...serials, m.serial])];
   }
   return { movement_ids, last_movement_at: m.createdAt, ...(serials.length ? { serials } : {}) };
+}
+
+export function roomQuantity(line: JetbuiltProjectItem): number {
+  return line.room?.quantity != null ? Number(line.room.quantity) : 1;
+}
+
+export function multiRoomError(where: string, qty: number) {
+  return new BillingConfigError(
+    `Jetbuilt ${where} has quantity ${qty}, so per-room quantities would be multiplied. ` +
+    'Move the stock-pull line to a room with quantity 1, or set JETBUILT_CHECKOUT_ROOM to one.',
+  );
+}
+
+/** Metadata for a freshly created line that landed in a multi-quantity room: zeroed and un-applied. */
+export function neutralisedCreate(line: JetbuiltProjectItem, movementId: string): UpdateProjectItemInput {
+  const meta = readInventoryMeta(line);
+  return {
+    quantity_per_room: 0,
+    metadata: {
+      ...(line.metadata ?? {}),
+      ...(meta ? { [METADATA_KEY]: { ...meta, movement_ids: meta.movement_ids.filter((id) => id !== movementId) } } : {}),
+    },
+  };
 }
 
 function round4(n: number) { return Math.round(n * 10_000) / 10_000; }
