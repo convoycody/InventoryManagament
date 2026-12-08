@@ -2,19 +2,18 @@
 import { audit } from '../audit.js';
 import { pool, query } from '../db/pool.js';
 import { billingHandlers } from '../integrations/index.js';
-import type { BillingHandler, PostingJob } from '../integrations/types.js';
+import { MAX_POSTING_ATTEMPTS as MAX_ATTEMPTS, type BillingHandler, type PostingJob } from '../integrations/types.js';
 
-const MAX_ATTEMPTS = 8;
-
-async function claimNext(system: string) {
+async function claimNext(system: string, onlyId: string | null) {
   // SKIP LOCKED lets several workers share the queue safely.
   const [row] = await query(
     `UPDATE bill_postings SET status = 'sending', attempts = attempts + 1, updated_at = now()
       WHERE id = (SELECT id FROM bill_postings
                    WHERE system = $1 AND status IN ('pending', 'failed') AND attempts < $2 AND next_attempt_at <= now()
+                     AND ($3::uuid IS NULL OR id = $3)
                    ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1)
       RETURNING *`,
-    [system, MAX_ATTEMPTS],
+    [system, MAX_ATTEMPTS, onlyId],
   );
   return row;
 }
@@ -31,8 +30,9 @@ async function loadJob(postingId: string): Promise<PostingJob> {
   return r;
 }
 
-export async function processOne(handler: BillingHandler): Promise<boolean> {
-  const posting = await claimNext(handler.system);
+/** Send the next due posting for this handler (or only `onlyId`, used by tests). */
+export async function processOne(handler: BillingHandler, onlyId: string | null = null): Promise<boolean> {
+  const posting = await claimNext(handler.system, onlyId);
   if (!posting) return false;
   const client = await pool.connect();
   const actor = `system:${handler.system}-billing`;

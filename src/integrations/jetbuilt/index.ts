@@ -1,28 +1,18 @@
-// Jetbuilt integration. Placeholder: the "Build Jetbuilt project sync" and
-// "Bill checkouts to Jetbuilt project items" threads fill these in.
+// Jetbuilt integration: shared HTTP client, project sync source, billing handler.
 import { config } from '../../config.js';
-import type { BillingHandler, ProjectSource } from '../types.js';
-import { JetbuiltHttp } from './http.js';
+import type { ProjectSource } from '../types.js';
+import { getJetbuiltHttp } from './client.js';
 import { fetchJetbuiltProjects } from './projects.js';
 
-// TODO(merge with billing thread): replace with the shared getJetbuiltHttp()
-// singleton so sync and billing share one rate limiter and the audit sink.
-let http: JetbuiltHttp | null = null;
-function jetbuiltHttp(): JetbuiltHttp {
-  http ??= new JetbuiltHttp({ apiKey: config.jetbuilt.apiKey, baseUrl: config.jetbuilt.baseUrl });
-  return http;
-}
+export * from './http.js';
+export * from './projectItems.js';
+export * from './client.js';
+export { fetchJetbuiltProjects, normalizeProject, parseBillableStages } from './projects.js';
+export { jetbuiltBilling, createJetbuiltBillingHandler } from './billing.js';
 
 export const jetbuiltProjects: ProjectSource = {
   system: 'jetbuilt',
   enabled: () => !!config.jetbuilt.apiKey,
-  fetchProjects: () => fetchJetbuiltProjects(jetbuiltHttp()),
-};
-
-export const jetbuiltBilling: BillingHandler = {
-  system: 'jetbuilt',
-  enabled: () => false, // flip on once create/update project item is implemented
-  async send() {
-    throw new Error('Jetbuilt billing not implemented yet');
-  },
+  // Shares one JetbuiltHttp (rate limiter + audit sink) with billing.
+  fetchProjects: () => fetchJetbuiltProjects(getJetbuiltHttp()),
 };
