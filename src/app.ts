@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ZodError } from 'zod';
 import { itemRoutes } from './routes/items.js';
+import { jetbuiltBillingRoutes } from './routes/jetbuiltBilling.js';
 import { locationRoutes } from './routes/locations.js';
 import { miscRoutes } from './routes/misc.js';
 import { movementRoutes } from './routes/movements.js';
@@ -27,6 +28,7 @@ export async function buildApp() {
   await app.register(locationRoutes);
   await app.register(projectRoutes);
   await app.register(movementRoutes);
+  await app.register(jetbuiltBillingRoutes);
 
   // Serve the built web UI (web/dist) when present; SPA fallback to index.html.
   const webDist = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../web/dist');

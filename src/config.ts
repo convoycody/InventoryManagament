@@ -11,6 +11,11 @@ export const config = {
   jetbuilt: {
     baseUrl: process.env.JETBUILT_BASE_URL ?? 'https://app.jetbuilt.com/api',
     apiKey: process.env.JETBUILT_API_KEY ?? '',
+    // Billing needs "API write access" enabled in Jetbuilt. Set false to queue postings without sending.
+    billingEnabled: (process.env.JETBUILT_BILLING_ENABLED ?? 'true') === 'true',
+    // GUESS: empty = Jetbuilt's default (the project's first room / system).
+    checkoutRoom: process.env.JETBUILT_CHECKOUT_ROOM || undefined,
+    checkoutSystem: process.env.JETBUILT_CHECKOUT_SYSTEM || undefined,
   },
   rentalworks: {
     baseUrl: process.env.RENTALWORKS_BASE_URL ?? '',
